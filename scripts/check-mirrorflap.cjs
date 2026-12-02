@@ -5,8 +5,9 @@ const html = fs.readFileSync(__dirname + '/../mirrorflap.html', 'utf8');
 const engine = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)]
   .map(m => m[1]).find(code => code.includes('function spawnPipe'));
 
-function controller() {
+function controller(storedBest = '4', storageBlocked = false) {
   const nodes = new Map(), events = {};
+  let stored = storedBest;
   let modal = false;
   function element() {
     const classes = new Set();
@@ -27,15 +28,41 @@ function controller() {
     addEventListener(k, f) {(events[k] ??= []).push(f);}
   };
   const c = {document, window: {devicePixelRatio: 1, addEventListener() {}},
-    localStorage: {getItem() {return '4';}, setItem() {}}, requestAnimationFrame() {},
+    localStorage: {
+      getItem() {if (storageBlocked) throw new Error('Storage blocked'); return stored;},
+      setItem(key, value) {if (storageBlocked) throw new Error('Storage blocked'); stored = value;}
+    }, requestAnimationFrame() {},
     getComputedStyle: () => ({getPropertyValue: () => '#123456'})};
   const instrumented = engine.replace(/requestAnimationFrame\(frame\);\s*\}\)\(\);\s*$/,
-    'requestAnimationFrame(frame); globalThis.api={flap,update,newGame,snapshot:()=>({started,over,score,elapsed,spawnTimer,ballA:{...ballA},ballB:{...ballB},pipes:pipes.map(p=>({...p}))})};})();');
+    'requestAnimationFrame(frame); globalThis.api={flap,update,newGame,passedPipe:()=>pipes.push({x:-1,gapAy:0,gapBy:0,passed:false}),snapshot:()=>({started,over,score,best,elapsed,spawnTimer,ballA:{...ballA},ballB:{...ballB},pipes:pipes.map(p=>({...p}))})};})();');
   assert.notEqual(instrumented, engine);
   vm.runInNewContext(instrumented, c);
-  return {api: c.api, document, nodes, modal(v) {modal = v;},
+  return {api: c.api, document, nodes, saved: () => stored, modal(v) {modal = v;},
     emit(k, e) {for (const f of events[k] || []) f(e);}};
 }
+
+for (const value of [null, '', 'NaN', 'broken', '-4', '2.5', '12oops', 'Infinity', '9007199254740992']) {
+  const damaged = controller(value);
+  assert.equal(damaged.api.snapshot().best, 0, `invalid stored score ${value} must reset safely`);
+  damaged.api.flap();
+  damaged.api.passedPipe();
+  damaged.api.update(0);
+  assert.equal(damaged.api.snapshot().score, 1);
+  assert.equal(damaged.saved(), '1', 'a real passed pipe must repair storage with the earned best');
+  damaged.api.newGame();
+  assert.equal(damaged.api.snapshot().best, 1, 'earned best must survive a new game');
+}
+const valid = controller('42');
+assert.equal(valid.api.snapshot().best, 42);
+valid.api.flap();
+valid.api.passedPipe();
+valid.api.update(0);
+assert.equal(valid.saved(), '42', 'a lower score must preserve the existing best');
+const blocked = controller(null, true);
+blocked.api.flap();
+blocked.api.passedPipe();
+blocked.api.update(0);
+assert.equal(blocked.api.snapshot().best, 1, 'blocked storage must not stop scoring');
 
 const game = controller();
 game.document.hidden = true;
@@ -85,4 +112,4 @@ assert.equal(game.nodes.get('overlayText').textContent, 'Both Down!', 'finished 
 game.api.newGame();
 assert.equal(game.nodes.get('overlayBtn').textContent, 'Start');
 assert.equal(game.api.snapshot().score, 0);
-console.log('PASS: Mirror Flap actual controller pauses both orbs/timers on hidden tab or privacy, waits for explicit resume, preserves collision/restart behavior.');
+console.log('PASS: Mirror Flap repairs invalid best scores, preserves valid scores and blocked-storage play; pauses both orbs/timers on hidden tab or privacy, waits for explicit resume, preserves collision/restart behavior.');
